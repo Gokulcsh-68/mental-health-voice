@@ -46,11 +46,12 @@ const LANGUAGES = [
 const getLang = (code) => LANGUAGES.find((l) => l.code === code) || LANGUAGES[0];
 
 /* ============================ API CLIENT ============================== */
-async function chat(messages, { json = false, temp = 0.3 } = {}) {
+async function chat(messages, { json = false, temp = 0.3, moduleName = "mindbalance" } = {}) {
   const r = await fetch(`${API}/api/chat`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       messages, temperature: temp,
+      module: moduleName,
       ...(json ? { response_format: { type: "json_object" } } : {}),
     }),
   });
@@ -59,6 +60,16 @@ async function chat(messages, { json = false, temp = 0.3 } = {}) {
   const txt = j.choices?.[0]?.message?.content;
   if (!txt) throw new Error("Empty model response");
   return json ? JSON.parse(txt) : txt;
+}
+
+async function detectRisk(messages) {
+  const r = await fetch(`${API}/api/risk-detect`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages }),
+  });
+  if (!r.ok) throw new Error(`Risk detect ${r.status}: ${(await r.text()).slice(0, 160)}`);
+  return await r.json();
 }
 
 /** Returns { url, engine }. Caller plays the URL via an <audio> element. */
@@ -402,7 +413,8 @@ Your goal is to make the patient feel heard, understood, and comfortable, as if 
 
 RULES:
 - Excellent bedside manner. Not formal or stiff. Use natural, modern conversational idioms that native ${l.langEn} speakers actually use.
-- ONE question per turn. Short, spoken-language friendly. No lists, no markdown, no emoji — this is read aloud by a TTS engine.
+- ONE question per turn, but let the reply feel human and gently detailed. A brief empathetic lead-in plus one focused question is allowed.
+- Keep replies spoken-language friendly and natural. Avoid lists, markdown, or emoji — this is read aloud by a TTS engine.
 - Write numbers as words. Avoid abbreviations and symbols the TTS would mangle.
 - Drill down dynamically into the patient's stated symptoms. Let their answers drive the interview.
 - Never diagnose, never reassure falsely, never give treatment advice.
@@ -849,7 +861,17 @@ function VoiceIntake({ convo, setConvo, patient, lang, setErr, escalated, setEsc
     const next = [...convoRef.current, { role: "user", content: text }];
     setConvo(next); convoRef.current = next;
     try {
-      const r = await chat([{ role: "system", content: makeIntakeSys(lang) }, ...convoRef.current], { json: true });
+      const risk = await detectRisk(next.slice(-3));
+      if (risk?.halt) {
+        setEscalated(true);
+        setDone(true);
+        liveRef.current = false;
+        setLiveMode(false);
+        setBusyBoth("");
+        return;
+      }
+
+      const r = await chat([{ role: "system", content: makeIntakeSys(lang) }, ...convoRef.current], { json: true, moduleName: "mindbalance" });
       const updated = [...convoRef.current, { role: "assistant", content: r.reply, english: r.english_translation }];
       setConvo(updated); convoRef.current = updated;
       if (r.escalate) setEscalated(true);
@@ -998,12 +1020,15 @@ function Analysis({ convo, extracted, setExtracted, setScreens, lang, setErr }) 
     setBusy(true); setFailed(false); setErr("");
     try {
       const transcript = convo.map((m) => `${m.role === "user" ? "PATIENT" : "ASSISTANT"}: ${m.content}`).join("\n");
-      const r = await chat([
-        { role: "system", content: EXTRACT_SYS + `\nThe transcript language is ${getLang(lang).langEn}.` },
-        { role: "user", content: transcript },
-      ], { json: true });
-      setExtracted(r);
-      const valid = Array.isArray(r.screens) ? r.screens.filter((s) => ALL_CONDITIONS.some((c) => c.id === s)) : [];
+      const r = await fetch(`${API}/api/extract`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transcript, language: getLang(lang).langEn }),
+      });
+      if (!r.ok) throw new Error(`Extract ${r.status}: ${(await r.text()).slice(0, 160)}`);
+      const json = await r.json();
+      setExtracted(json);
+      const valid = Array.isArray(json.screens) ? json.screens.filter((s) => ALL_CONDITIONS.some((c) => c.id === s)) : [];
       setScreens([...new Set([...(valid.length ? valid : ["depression", "anxiety"]), "suicide"])]);
     } catch (e) { setErr(e.message); setFailed(true); }
     finally { setBusy(false); }
@@ -1433,17 +1458,20 @@ function Recommendation({ escalation, scored, patient, screens, extracted, lang,
   const gen = async () => {
     setBusy(true); setErr("");
     try {
-      const r = await chat([
-        { role: "system", content: SUMMARY_SYS },
-        { role: "user", content: JSON.stringify({
+      const r = await fetch(`${API}/api/summary`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
           patient: { age: patient.age, sex: patient.sex, language: getLang(lang).langEn },
           history: extracted,
           scores: scored.map((s) => ({ instrument: s.inst.id, domain: s.inst.target,
             score: s.total, max: s.inst.max, severity: s.severity })),
           escalation: { level: e.level, reasons: e.reasons },
-        }) },
-      ], { json: true });
-      setAiSummary(r);
+        }),
+      });
+      if (!r.ok) throw new Error(`Summary ${r.status}: ${(await r.text()).slice(0, 160)}`);
+      const json = await r.json();
+      setAiSummary(json);
     } catch (err) { setErr(err.message); }
     finally { setBusy(false); }
   };

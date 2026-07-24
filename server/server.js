@@ -3,6 +3,15 @@ import cors from "cors";
 import multer from "multer";
 import "dotenv/config";
 
+import { BASE_SYSTEM_PROMPT } from "./modules/base.js";
+import { TELEGARUDA_OVERLAY } from "./modules/telegaruda.js";
+import { MINDBALANCE_OVERLAY } from "./modules/mindbalance.js";
+import { ANTENATAL_OVERLAY } from "./modules/antenatal.js";
+import { PETSYNC_OVERLAY } from "./modules/petsync.js";
+import { RISK_DETECTION_PROMPT, RISK_HALT_PROMPT } from "./modules/risk.js";
+import { EXTRACTION_PROMPT } from "./modules/extraction.js";
+import { SUMMARY_PROMPT } from "./modules/summary.js";
+
 const app = express();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
 
@@ -11,6 +20,7 @@ app.use(express.json({ limit: "10mb" }));
 
 const SARVAM = "https://api.sarvam.ai";
 const OPENAI = "https://api.openai.com/v1";
+const TELE_MANAS = "14416";
 
 /* Languages Sarvam handles natively. Everything else -> OpenAI. */
 const SARVAM_LANGS = new Set([
@@ -22,6 +32,33 @@ const SARVAM_LANGS = new Set([
 const SARVAM_SPEAKER = { female: "anushka", male: "abhilash" };
 
 const sarvamHeaders = { "api-subscription-key": process.env.SARVAM_KEY };
+
+const MODULE_OVERLAYS = {
+  telegaruda: TELEGARUDA_OVERLAY,
+  mindbalance: MINDBALANCE_OVERLAY,
+  antenatal: ANTENATAL_OVERLAY,
+  petsync: PETSYNC_OVERLAY,
+};
+
+function buildSystemPrompt(moduleName = "mindbalance") {
+  const overlay = MODULE_OVERLAYS[moduleName] || MODULE_OVERLAYS.mindbalance || "";
+  return `${BASE_SYSTEM_PROMPT}\n\n${overlay}`.trim();
+}
+
+async function postOpenAIChat(payload, label = "chat") {
+  const r = await fetch(`${OPENAI}/chat/completions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${process.env.OPENAI_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  const text = await r.text();
+  if (!r.ok) {
+    throw new Error(`${label} ${r.status}: ${text.slice(0, 300)}`);
+  }
+
+  return { response: r, text };
+}
 
 /* ---------------------------- TTS ---------------------------- */
 app.post("/api/tts", async (req, res) => {
@@ -110,15 +147,104 @@ app.post("/api/stt", upload.single("file"), async (req, res) => {
   }
 });
 
+/* --------------------- RISK DETECTION ----------------------- */
+app.post("/api/risk-detect", async (req, res) => {
+  try {
+    const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    const recent = messages.slice(-2);
+    if (!recent.length) return res.status(400).json({ error: "messages required" });
+
+    const { response, text } = await postOpenAIChat({
+      model: "gpt-4o",
+      temperature: 0,
+      messages: [
+        { role: "system", content: RISK_DETECTION_PROMPT },
+        { role: "user", content: JSON.stringify({ recent_messages: recent }) },
+      ],
+      response_format: { type: "json_object" },
+    }, "risk-detect");
+
+    const parsed = JSON.parse(text);
+    const halt = parsed?.risk === "possible" || parsed?.risk === "explicit";
+    const resources = halt ? { primary: `Tele-MANAS ${TELE_MANAS}`, note: "Displayed from application constants." } : null;
+
+    res.status(response.status).set("Content-Type", "application/json").send(JSON.stringify({
+      ...parsed,
+      halt,
+      resources,
+      crisis_prompt: halt ? RISK_HALT_PROMPT : null,
+    }));
+  } catch (e) {
+    console.error("[risk-detect]", e.message);
+    res.status(502).json({ error: e.message });
+  }
+});
+
+/* -------------------- EXTRACTION ENDPOINT ------------------- */
+app.post("/api/extract", async (req, res) => {
+  try {
+    const payload = req.body || {};
+    const transcript = payload.transcript || "";
+    const language = payload.language || "en";
+    if (!transcript.trim()) return res.status(400).json({ error: "transcript required" });
+
+    const { response, text } = await postOpenAIChat({
+      model: "gpt-4o",
+      temperature: 0.1,
+      messages: [
+        { role: "system", content: EXTRACTION_PROMPT + `\nThe transcript language is ${language}.` },
+        { role: "user", content: transcript },
+      ],
+      response_format: { type: "json_object" },
+    }, "extract");
+
+    res.status(response.status).set("Content-Type", "application/json").send(text);
+  } catch (e) {
+    console.error("[extract]", e.message);
+    res.status(502).json({ error: e.message });
+  }
+});
+
+/* --------------------- SUMMARY ENDPOINT --------------------- */
+app.post("/api/summary", async (req, res) => {
+  try {
+    const payload = req.body || {};
+    if (!payload.history && !payload.patient) return res.status(400).json({ error: "summary payload required" });
+
+    const { response, text } = await postOpenAIChat({
+      model: "gpt-4o",
+      temperature: 0.1,
+      messages: [
+        { role: "system", content: SUMMARY_PROMPT },
+        { role: "user", content: JSON.stringify(payload) },
+      ],
+      response_format: { type: "json_object" },
+    }, "summary");
+
+    res.status(response.status).set("Content-Type", "application/json").send(text);
+  } catch (e) {
+    console.error("[summary]", e.message);
+    res.status(502).json({ error: e.message });
+  }
+});
+
 /* ---------------------------- CHAT --------------------------- */
 app.post("/api/chat", async (req, res) => {
   try {
-    const r = await fetch(`${OPENAI}/chat/completions`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${process.env.OPENAI_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "gpt-4o", ...req.body }),
-    });
-    res.status(r.status).set("Content-Type", "application/json").send(await r.text());
+    const body = req.body || {};
+    const moduleName = body.module || "mindbalance";
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const { response, text } = await postOpenAIChat({
+      model: "gpt-4o",
+      temperature: body.temperature ?? 0.3,
+      ...(body.response_format ? { response_format: body.response_format } : {}),
+      messages: [
+        { role: "system", content: buildSystemPrompt(moduleName) },
+        ...messages,
+      ],
+    }, "chat");
+
+    res.status(response.status).set("Content-Type", "application/json").send(text);
   } catch (e) {
     console.error("[chat]", e.message);
     res.status(502).json({ error: e.message });

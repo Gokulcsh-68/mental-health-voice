@@ -46,3 +46,14 @@ convention, not a safeguard. Do not put real patient data through this.
 
 Microphone access requires a secure context — `localhost` works, plain HTTP hosts do not.
 Deploy over HTTPS.# mental-health-voice
+
+
+Backend 
+
+cd server
+npm run dev
+
+Frontend
+
+cd web
+npm run dev -- --host 0.0.0.0
