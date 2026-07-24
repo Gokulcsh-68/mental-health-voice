@@ -14,8 +14,17 @@ import { SUMMARY_PROMPT } from "./modules/summary.js";
 
 const app = express();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
+const allowedOrigins =
+  process.env.APP_ORIGIN === "*"
+    ? true
+    : process.env.APP_ORIGIN
+      ? process.env.APP_ORIGIN.split(",")
+      : true;
 
-app.use(cors({ origin: process.env.APP_ORIGIN?.split(",") || true }));
+app.use(cors({
+  origin: allowedOrigins,
+  credentials: true,
+}));
 app.use(express.json({ limit: "10mb" }));
 
 const SARVAM = "https://api.sarvam.ai";
